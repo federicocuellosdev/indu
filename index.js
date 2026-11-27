@@ -394,7 +394,8 @@ app.post('/preston', async (req, res) => {
                 name: `${nombre_completo} - onboarding`,
                 custom_fields_values: [
                     { field_id: PRESTON_V2_LEAD_TELEFONO_FIELD_ID, values: [{ value: telefono_normalizado }] },
-                    { field_id: PRESTON_V2_LEAD_INTENTO_FIELD_ID, values: [{ value: nuevo_intento }] }
+                    { field_id: PRESTON_V2_LEAD_INTENTO_FIELD_ID, values: [{ value: nuevo_intento }] },
+                    ...utmCustomFields(req.body)
                 ],
                 _embedded: { tags }
             }
@@ -443,7 +444,8 @@ app.post('/preston', async (req, res) => {
                 status_id: PRESTON_V2_ETAPA_INCOMPLETO,
                 custom_fields_values: [
                     { field_id: PRESTON_V2_LEAD_TELEFONO_FIELD_ID, values: [{ value: telefono_normalizado }] },
-                    { field_id: PRESTON_V2_LEAD_INTENTO_FIELD_ID, values: [{ value: 1 }] }
+                    { field_id: PRESTON_V2_LEAD_INTENTO_FIELD_ID, values: [{ value: 1 }] },
+                    ...utmCustomFields(req.body)
                 ],
                 _embedded: {
                     contacts: [{ id: contacto_id }],
@@ -466,21 +468,26 @@ app.post('/preston', async (req, res) => {
             }
         }
 
-        // 6. Meta CAPI: Lead server-side con event_id compartido para dedup con el pixel browser.
+        // 6. Meta CAPI: Lead server-side SOLO si se creó un lead nuevo en Kommo.
+        // Reintentos y reaperturas de Perdidos no disparan (evita inflar Meta sin
+        // contrapartida en Kommo). Dedup con pixel browser por event_id.
         const event_id = `preston_lead_${lead_id}_${Date.now()}`
-        try {
-            await sendPrestonLeadCapi(buildPrestonCapiCtx(req, {
-                event_id,
-                nombre: first_name,
-                apellido: last_name,
-                telefono: telefono_normalizado,
-                dni: dni_normalizado,
-                email,
-                categoria,
-                lead_id
-            }))
-        } catch (e) {
-            console.error('Preston - CAPI call failed:', e?.message || e)
+        const dispararCapi = !lead_reutilizado && !lead_solo_nota
+        if (dispararCapi) {
+            try {
+                await sendPrestonLeadCapi(buildPrestonCapiCtx(req, {
+                    event_id,
+                    nombre: first_name,
+                    apellido: last_name,
+                    telefono: telefono_normalizado,
+                    dni: dni_normalizado,
+                    email,
+                    categoria,
+                    lead_id
+                }))
+            } catch (e) {
+                console.error('Preston - CAPI call failed:', e?.message || e)
+            }
         }
 
         res.json({
@@ -545,6 +552,25 @@ const PRESTON_V2_LEAD_TELEFONO_FIELD_ID = 1990819
 // Custom field "intento" en Lead. Cuenta cuántas veces el contacto retomó
 // el onboarding (1 al crear, +1 en cada reutilización).
 const PRESTON_V2_LEAD_INTENTO_FIELD_ID = 1990845
+// UTMs — campos Lead ya existentes en Kommo Preston. Se guardan al crear
+// el lead y en cada reintento (modelo last-touch: la última URL con UTMs
+// pisa a la anterior; si el reintento no trae UTMs, no se tocan).
+const PRESTON_LEAD_UTM_SOURCE_FIELD_ID   = 796846
+const PRESTON_LEAD_UTM_MEDIUM_FIELD_ID   = 796842
+const PRESTON_LEAD_UTM_CAMPAIGN_FIELD_ID = 796844
+const PRESTON_LEAD_UTM_CONTENT_FIELD_ID  = 796840
+
+// Helper: devuelve los custom_fields_values del lead para las UTMs que
+// efectivamente lleguen en el body (si viene vacío, no se pushea nada → no
+// se pisa un valor anterior). fbclid no tiene campo propio: va a la nota.
+function utmCustomFields(body){
+    const out = []
+    if (body?.utm_source)   out.push({ field_id: PRESTON_LEAD_UTM_SOURCE_FIELD_ID,   values: [{ value: String(body.utm_source) }] })
+    if (body?.utm_medium)   out.push({ field_id: PRESTON_LEAD_UTM_MEDIUM_FIELD_ID,   values: [{ value: String(body.utm_medium) }] })
+    if (body?.utm_campaign) out.push({ field_id: PRESTON_LEAD_UTM_CAMPAIGN_FIELD_ID, values: [{ value: String(body.utm_campaign) }] })
+    if (body?.utm_content)  out.push({ field_id: PRESTON_LEAD_UTM_CONTENT_FIELD_ID,  values: [{ value: String(body.utm_content) }] })
+    return out
+}
 
 // YAFUE — cuenta Kommo separada (soporteyafuear). Los leads con
 // categoria='YAFUE' se derivan acá en vez de a Preston.
@@ -750,6 +776,14 @@ async function handlePrestonV2Yafue(req, res, datos) {
         if (detalle_label) nota_lines.push(`Detalle: ${detalle_label}`)
         if (jurisdiccion) nota_lines.push(`Jurisdicción: ${jurisdiccion}`)
         if (email) nota_lines.push(`Email: ${email}`)
+        // Attribution de Meta/Google. YAFUE es otra cuenta Kommo (sin los
+        // custom_fields de UTM del Preston), así que viajan en la nota.
+        if (req.body?.utm_source)      nota_lines.push(`utm_source: ${req.body.utm_source}`)
+        if (req.body?.utm_medium)      nota_lines.push(`utm_medium: ${req.body.utm_medium}`)
+        if (req.body?.utm_campaign)    nota_lines.push(`utm_campaign: ${req.body.utm_campaign}`)
+        if (req.body?.utm_content)     nota_lines.push(`utm_content: ${req.body.utm_content}`)
+        if (req.body?.fbclid)          nota_lines.push(`fbclid: ${req.body.fbclid}`)
+        if (req.body?.first_touch_url) nota_lines.push(`Entrada: ${req.body.first_touch_url}`)
         try {
             await kommo_api.post(`/leads/${lead_id}/notes`, [{
                 note_type: 'common',
@@ -757,22 +791,26 @@ async function handlePrestonV2Yafue(req, res, datos) {
             }])
         } catch (e) { /* soft-fail */ }
 
-        // Meta CAPI: Lead server-side con event_id compartido para dedup con el pixel browser.
-        // Mismo píxel de Preston (no YAFUE): el usuario sigue en el sitio preston.com.ar y es
-        // ahí donde se contabiliza la conversión publicitaria.
+        // Meta CAPI: Lead server-side SOLO si se creó un lead nuevo en Kommo YAFUE.
+        // Mismo píxel de Preston (no YAFUE): el usuario sigue en el sitio preston.com.ar
+        // y es ahí donde se contabiliza la conversión publicitaria. En reintentos y
+        // reaperturas de Perdidos no se dispara.
         const event_id = `preston_lead_${lead_id}_${Date.now()}`
-        try {
-            await sendPrestonLeadCapi(buildPrestonCapiCtx(req, {
-                event_id,
-                nombre, apellido,
-                telefono: telefono_normalizado,
-                dni: dni_normalizado,
-                email,
-                categoria: 'YAFUE',
-                lead_id
-            }))
-        } catch (e) {
-            console.error('Preston v2 → YAFUE - CAPI call failed:', e?.message || e)
+        const dispararCapi = !lead_reutilizado && !lead_solo_nota
+        if (dispararCapi) {
+            try {
+                await sendPrestonLeadCapi(buildPrestonCapiCtx(req, {
+                    event_id,
+                    nombre, apellido,
+                    telefono: telefono_normalizado,
+                    dni: dni_normalizado,
+                    email,
+                    categoria: 'YAFUE',
+                    lead_id
+                }))
+            } catch (e) {
+                console.error('Preston v2 → YAFUE - CAPI call failed:', e?.message || e)
+            }
         }
 
         return res.json({
@@ -996,7 +1034,8 @@ app.post('/preston-v2', async (req, res) => {
                 name: `${nombre_completo} - onboarding v2`,
                 custom_fields_values: [
                     { field_id: PRESTON_V2_LEAD_TELEFONO_FIELD_ID, values: [{ value: telefono_normalizado }] },
-                    { field_id: PRESTON_V2_LEAD_INTENTO_FIELD_ID, values: [{ value: nuevo_intento }] }
+                    { field_id: PRESTON_V2_LEAD_INTENTO_FIELD_ID, values: [{ value: nuevo_intento }] },
+                    ...utmCustomFields(req.body)
                 ],
                 _embedded: { tags }
             }
@@ -1046,7 +1085,8 @@ app.post('/preston-v2', async (req, res) => {
                 status_id: etapa_id,
                 custom_fields_values: [
                     { field_id: PRESTON_V2_LEAD_TELEFONO_FIELD_ID, values: [{ value: telefono_normalizado }] },
-                    { field_id: PRESTON_V2_LEAD_INTENTO_FIELD_ID, values: [{ value: 1 }] }
+                    { field_id: PRESTON_V2_LEAD_INTENTO_FIELD_ID, values: [{ value: 1 }] },
+                    ...utmCustomFields(req.body)
                 ],
                 _embedded: {
                     contacts: [{ id: contacto_id }],
@@ -1068,6 +1108,10 @@ app.post('/preston-v2', async (req, res) => {
         if (motivo_yafue) nota_lines.push(`Motivo YAFUE: ${motivo_yafue}`)
         if (jurisdiccion) nota_lines.push(`Jurisdicción: ${jurisdiccion}`)
         if (email) nota_lines.push(`Email: ${email}`)
+        // fbclid y first_touch_url no tienen campo propio en Kommo: se adjuntan
+        // a la nota para no perder la trazabilidad del click.
+        if (req.body?.fbclid)          nota_lines.push(`fbclid: ${req.body.fbclid}`)
+        if (req.body?.first_touch_url) nota_lines.push(`Entrada: ${req.body.first_touch_url}`)
         if (nota_lines.length > 2) {
             try {
                 await kommo_api.post(`/leads/${lead_id}/notes`, [{
@@ -1079,20 +1123,27 @@ app.post('/preston-v2', async (req, res) => {
             }
         }
 
-        // 5. Meta CAPI: dispara Lead server-side con event_id compartido para dedup con el pixel browser.
+        // 5. Meta CAPI: dispara Lead server-side SOLO si se creó un lead nuevo en Kommo.
+        // En reintentos (lead_reutilizado) y reaperturas de Perdidos (lead_solo_nota)
+        // NO se dispara, para evitar inflar Meta sin tener un lead nuevo en Kommo.
+        // El browser aplica el mismo criterio con el flag lead_reutilizado/lead_solo_nota
+        // que devolvemos en la respuesta. Dedup con el pixel browser por event_id.
         const event_id = `preston_lead_${lead_id}_${Date.now()}`
-        try {
-            await sendPrestonLeadCapi(buildPrestonCapiCtx(req, {
-                event_id,
-                nombre, apellido,
-                telefono: telefono_normalizado,
-                dni: dni_normalizado,
-                email,
-                categoria,
-                lead_id
-            }))
-        } catch (e) {
-            console.error('Preston v2 - CAPI call failed:', e?.message || e)
+        const dispararCapi = !lead_reutilizado && !lead_solo_nota
+        if (dispararCapi) {
+            try {
+                await sendPrestonLeadCapi(buildPrestonCapiCtx(req, {
+                    event_id,
+                    nombre, apellido,
+                    telefono: telefono_normalizado,
+                    dni: dni_normalizado,
+                    email,
+                    categoria,
+                    lead_id
+                }))
+            } catch (e) {
+                console.error('Preston v2 - CAPI call failed:', e?.message || e)
+            }
         }
 
         res.json({
