@@ -217,6 +217,17 @@ app.post('/api/kommo-contacto', async (req, res) => {
     }
 })
 
+// Kommo reemplaza TODAS las etiquetas de la entidad por las que llegan en
+// `_embedded.tags`: las que no se envían se desvinculan. Para sumar sin borrar
+// las que puso el equipo hay que mandar las existentes + las nuevas.
+function conservarTags(existentes, nuevas) {
+    const previas = (existentes || []).map(t => ({ id: t.id }))
+    const agregadas = nuevas.filter(n => !(existentes || []).some(t =>
+        n.id ? t.id === n.id : String(t.name).toLowerCase() === String(n.name).toLowerCase()
+    ))
+    return [...previas, ...agregadas]
+}
+
 // Kommo: Ruta para crear un contacto y un lead en el embudo 'breal' con etiqueta
 app.post('/preston', async (req, res) => {
     const kommo_preston_subdominio = process.env.KOMMO_PRESTON_SUBDOMINIO
@@ -345,8 +356,10 @@ app.post('/preston', async (req, res) => {
         //    - GANADO (142) o sin lead: se crea uno nuevo
         let lead_existente = null
         let lead_perdido = null
+        let contacto_tags = null // null = no se pudieron leer
         try {
             const cr = await kommo_api.get(`/contacts/${contacto_id}?with=leads`)
+            contacto_tags = cr.data?._embedded?.tags || []
             const leadIds = (cr.data?._embedded?.leads || []).map(l => l.id)
             if (leadIds.length > 0) {
                 const idsQS = leadIds.map(id => `filter[id][]=${id}`).join('&')
@@ -397,7 +410,7 @@ app.post('/preston', async (req, res) => {
                     { field_id: PRESTON_V2_LEAD_INTENTO_FIELD_ID, values: [{ value: nuevo_intento }] },
                     ...utmCustomFields(req.body)
                 ],
-                _embedded: { tags }
+                _embedded: { tags: conservarTags(lead_existente._embedded?.tags, tags) }
             }
             // Si el lead vivía en el pipeline legacy, se transfiere al pipeline v2 onboarding
             if (lead_existente.pipeline_id === PRESTON_V1_LEGACY_PIPELINE_ID) {
@@ -457,11 +470,12 @@ app.post('/preston', async (req, res) => {
             console.log('Preston - Lead creado (intento=1):', lead_id)
         }
 
-        // 5. Agregar etiqueta al contacto (si existe)
-        if (tag_id) {
+        // 5. Agregar etiqueta al contacto (si existe). Si no se pudieron leer las
+        //    etiquetas actuales no se toca, para no borrarlas.
+        if (tag_id && contacto_tags) {
             try {
                 await kommo_api.patch(`/contacts/${contacto_id}`, {
-                    _embedded: { tags: [{ id: tag_id }] }
+                    _embedded: { tags: conservarTags(contacto_tags, [{ id: tag_id }]) }
                 })
             } catch (contactTagError) {
                 console.error('Preston - Error al agregar etiqueta al contacto:', contactTagError.response?.data || contactTagError.message)
@@ -724,7 +738,7 @@ async function handlePrestonV2Yafue(req, res, datos) {
                     { field_id: YAFUE_LEAD_TELEFONO_FIELD_ID, values: [{ value: telefono_normalizado }] },
                     { field_id: YAFUE_LEAD_INTENTO_FIELD_ID, values: [{ value: nuevo_intento }] }
                 ],
-                _embedded: { tags }
+                _embedded: { tags: conservarTags(lead_existente._embedded?.tags, tags) }
             }
             try {
                 await kommo_api.patch(`/leads/${lead_id}`, update)
@@ -1037,7 +1051,7 @@ app.post('/preston-v2', async (req, res) => {
                     { field_id: PRESTON_V2_LEAD_INTENTO_FIELD_ID, values: [{ value: nuevo_intento }] },
                     ...utmCustomFields(req.body)
                 ],
-                _embedded: { tags }
+                _embedded: { tags: conservarTags(lead_existente._embedded?.tags, tags) }
             }
             if (lead_existente.pipeline_id === PRESTON_V1_LEGACY_PIPELINE_ID) {
                 update.pipeline_id = PRESTON_V2_PIPELINE_ID
@@ -1259,9 +1273,9 @@ app.patch('/preston-v2/:leadId', uploadPrestonV2.any(), async (req, res) => {
             }
         }
 
-        // 3. Mover el lead a la etapa "completo" (Paso 3 finalizado), SALVO que el lead
-        //    esté Perdido (143): en ese caso se mantiene Perdido, no se reactiva al pasar
-        //    por el Paso 3. Las notas y archivos quedan de todas formas asociados al lead.
+        // 3. Mover el lead a la etapa "completo" (Paso 3 finalizado), SOLO si sigue en
+        //    "incompleto". Si está Perdido (143) no se reactiva, y si el equipo ya lo avanzó
+        //    a otra etapa no se retrocede. Las notas y archivos quedan igual en el lead.
         let etapa_actualizada = false
         let lead_perdido_preservado = false
         try {
@@ -1270,6 +1284,8 @@ app.patch('/preston-v2/:leadId', uploadPrestonV2.any(), async (req, res) => {
             if (statusActual === 143) {
                 lead_perdido_preservado = true
                 console.log(`Preston v2 - Lead ${leadId} está Perdido: se preserva el estado, no se mueve a COMPLETO`)
+            } else if (statusActual !== PRESTON_V2_ETAPA_INCOMPLETO) {
+                console.log(`Preston v2 - Lead ${leadId} ya está en la etapa ${statusActual}: se conserva, no se mueve a COMPLETO`)
             } else {
                 await kommo_api.patch(`/leads/${leadId}`, { status_id: PRESTON_V2_ETAPA_COMPLETO })
                 etapa_actualizada = true
